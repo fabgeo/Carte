@@ -1,37 +1,40 @@
-// ===== Interface + modes solo / en ligne =====
+// ===== Interface + salon (solo ou en ligne) =====
 const $app = document.getElementById('app');
 const $status = document.getElementById('status');
 const PEER_PREFIX = 'carte-jeu-fabgeo-';
+const MAX_PLAYERS = 8;
 
 const store = {
   get(k, d) { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch { return d; } },
   set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} },
 };
-let roster = store.get('roster', null) || defaultRoster();
+let roster = (store.get('roster', null) || defaultRoster()).map(sanitizeCard).filter(Boolean);
+if (roster.length < 2) roster = defaultRoster();
 let myName = store.get('name', '');
 let artMode = store.get('art', 'photo'); // 'photo' ou 'dessin'
 const saveRoster = () => store.set('roster', roster);
 
-let ctrl = null;      // contrôleur de partie en cours
-let peer = null;
+let session = null; // Room (hôte) ou Guest (invité)
 
 function toast(msg) {
   const t = document.getElementById('toast');
   t.textContent = msg; t.classList.remove('hidden');
-  clearTimeout(toast._t); toast._t = setTimeout(() => t.classList.add('hidden'), 2500);
+  clearTimeout(toast._t); toast._t = setTimeout(() => t.classList.add('hidden'), 2800);
 }
 function setStatus(s) { $status.textContent = s || ''; }
+const on = (id, f) => { const el = document.getElementById(id); if (el) el.onclick = f; };
 
 // ---------- Rendu d'une carte ----------
 function cardHTML(c, o = {}) {
   const e = EFFECTS[c.effect] || EFFECTS.none;
   const h = hash(c.seed + c.name);
+  const [emoji, kw] = ANIMALS[hash(c.seed) % ANIMALS.length];
   const power = o.power ?? c.power;
   const changed = o.power != null && o.power !== c.power;
   return `<div class="card ${o.cls || ''}" ${c.uid ? `data-uid="${c.uid}"` : ''} style="--h:${h % 360}">
     <div class="art">
-      <span class="emoji">${EMOJIS[h % EMOJIS.length]}</span>
-      ${artMode === 'photo' ? `<img src="https://picsum.photos/seed/${encodeURIComponent(c.seed)}/260/180" alt="" loading="lazy" onerror="this.remove()">` : ''}
+      <span class="emoji">${emoji}</span>
+      ${artMode === 'photo' ? `<img src="https://loremflickr.com/320/220/${kw}?lock=${hash(c.seed) % 9000 + 1}" alt="" loading="lazy" onerror="this.remove()">` : ''}
     </div>
     <div class="power ${changed ? 'changed' : ''}">${power}</div>
     <div class="cname">${esc(c.name)}</div>
@@ -42,43 +45,48 @@ const backHTML = (cls = '') => `<div class="card back ${cls}"><span>🃏</span><
 
 // ---------- Menu ----------
 function showMenu() {
-  leaveGame();
+  leave();
   const join = new URLSearchParams(location.search).get('join');
   $app.innerHTML = `
     <section class="panel menu">
-      <p class="lead">Chaque joueur pose une carte, la plus forte gagne la manche. Attention aux effets !
-      Premier à <b>5 points</b> gagne.</p>
+      <p class="lead">De 2 à 8 joueurs. Chacun pose une carte en même temps, la plus forte gagne la manche.
+      Attention aux effets ! Quand tout le monde a vidé sa main, chacun reprend 5 cartes.</p>
       <label>Ton prénom <input id="name" maxlength="16" value="${esc(myName)}" placeholder="Ex : Bob"></label>
       ${join ? `
-        <div class="joinbox">Tu as été invité dans la partie <b>${esc(join)}</b>.</div>
-        <button class="big primary" id="btnJoin">🔗 Rejoindre la partie</button>
+        <div class="joinbox">Tu as été invité dans le salon <b>${esc(join)}</b>.</div>
+        <button class="big primary" id="btnJoin">🔗 Rejoindre le salon</button>
         <button class="link" id="btnCancelJoin">Annuler</button>
       ` : `
-        <button class="big primary" id="btnSolo">🤖 Jouer en solo</button>
-        <button class="big" id="btnHost">🌐 Créer une partie en ligne</button>
-        <div class="row"><input id="code" placeholder="Code de partie" maxlength="8"><button id="btnCode">Rejoindre</button></div>
-        <button class="big ghost" id="btnEdit">✏️ Créer / modifier les cartes (${roster.length})</button>
+        <button class="big primary" id="btnHost">🌐 Créer un salon en ligne</button>
+        <div class="row"><input id="code" placeholder="Code du salon" maxlength="8"><button id="btnCode">Rejoindre</button></div>
+        <button class="big" id="btnSolo">🤖 Jouer en solo (contre des robots)</button>
+        <button class="big ghost" id="btnEdit">✏️ Mes cartes (${roster.length})</button>
         <details class="rules"><summary>Règles & effets</summary>
+          <p>Chaque manche, tout le monde pose une carte face cachée, puis on les retourne : la plus forte (après les effets) gagne 1 point.
+          En cas d'égalité en tête, personne ne marque. On joue toute sa main ; ensuite chacun reprend 5 nouvelles cartes.
+          Le premier à atteindre le score choisi (5 par défaut) gagne.</p>
           <ul>${EFFECT_KEYS.map(k => `<li><b>${EFFECTS[k].icon} ${EFFECTS[k].label}</b> — ${EFFECTS[k].desc}</li>`).join('')}</ul>
-          <p>Chacun a 5 cartes en main et en repioche une après chaque manche. Si une main est vide, la partie s'arrête et le meilleur score gagne.</p>
         </details>
       `}
     </section>`;
   const nameOk = () => {
-    myName = document.getElementById('name').value.trim() || 'Joueur';
+    myName = cleanName(document.getElementById('name').value, 16) || 'Joueur';
     store.set('name', myName);
-    return myName;
   };
-  const on = (id, f) => { const el = document.getElementById(id); if (el) el.onclick = f; };
-  on('btnSolo', () => { nameOk(); startSolo(); });
-  on('btnHost', () => { nameOk(); startHost(); });
+  on('btnSolo', () => { nameOk(); session = new Room(false); });
+  on('btnHost', () => { nameOk(); if (needPeer()) session = new Room(true); });
   on('btnEdit', showEditor);
-  on('btnCode', () => { const c = document.getElementById('code').value.trim().toUpperCase(); if (c) { nameOk(); startGuest(c); } });
-  on('btnJoin', () => { nameOk(); startGuest(join.toUpperCase()); });
+  on('btnCode', () => { const c = document.getElementById('code').value.trim().toUpperCase(); if (c && needPeer()) { nameOk(); session = new Guest(c); } });
+  on('btnJoin', () => { nameOk(); if (needPeer()) session = new Guest(join.toUpperCase()); });
   on('btnCancelJoin', () => { history.replaceState(null, '', location.pathname); showMenu(); });
 }
 
-// ---------- Éditeur de cartes ----------
+function needPeer() {
+  if (typeof Peer === 'undefined') { toast('Impossible de charger le module en ligne (connexion internet ?)'); return false; }
+  return true;
+}
+
+// ---------- Éditeur de cartes (cartes perso, utilisées en solo et proposables en ligne) ----------
 function showEditor() {
   $app.innerHTML = `
     <section class="panel">
@@ -89,12 +97,12 @@ function showEditor() {
       </div>
       <div class="row wrap">
         <button id="btnBulk">📋 Ajouter plusieurs noms</button>
-        <button id="btnShuffle">🎲 Tout re-mélanger (effets, forces, images)</button>
+        <button id="btnShuffle">🎲 Tout re-mélanger</button>
+        <button id="btnArt">${artMode === 'photo' ? '🎨 Images : photos d\'animaux' : '🎨 Images : dessins d\'animaux'}</button>
         <button id="btnReset" class="danger">↺ Cartes par défaut</button>
-        <button id="btnArt">${artMode === 'photo' ? '🎨 Images : photos' : '🎨 Images : dessins'}</button>
         <button id="btnBack" class="ghost">← Retour</button>
       </div>
-      <p class="hint">Les cartes sont enregistrées dans ton navigateur. En ligne, ce sont les cartes de celui qui crée la partie qui sont utilisées.</p>
+      <p class="hint">Tes cartes sont enregistrées dans ton navigateur. Dans un salon, le bouton « Proposer mes cartes » les ajoute à la partie.</p>
     </section>
     <section class="editor-grid">${roster.map(c => `
       <div class="edit-item" data-id="${c.id}">
@@ -104,37 +112,33 @@ function showEditor() {
           <input data-f="power" type="number" min="0" max="20" value="${c.power}" title="Force">
           <select data-f="effect">${EFFECT_KEYS.map(k => `<option value="${k}" ${k === c.effect ? 'selected' : ''}>${EFFECTS[k].icon} ${EFFECTS[k].label}</option>`).join('')}</select>
         </div>
-        <div class="row"><button data-a="img" title="Nouvelle image">🖼️</button><button data-a="dice" title="Effet et force au hasard">🎲</button><button data-a="del" class="danger" title="Supprimer">🗑️</button></div>
+        <div class="row"><button data-a="img" title="Nouvel animal">🐾</button><button data-a="dice" title="Effet et force au hasard">🎲</button><button data-a="del" class="danger" title="Supprimer">🗑️</button></div>
       </div>`).join('')}
     </section>`;
 
-  const add = (name, eff) => { if (name) roster.push(makeCard(name, eff || undefined)); };
-  document.getElementById('btnAdd').onclick = () => {
-    add(document.getElementById('newName').value.trim(), document.getElementById('newEffect').value);
+  const add = (name, eff) => { name = cleanName(name); if (name) roster.push(makeCard(name, eff || undefined)); };
+  on('btnAdd', () => {
+    add(document.getElementById('newName').value, document.getElementById('newEffect').value);
     saveRoster(); showEditor(); document.getElementById('newName').focus();
-  };
+  });
   document.getElementById('newName').onkeydown = e => { if (e.key === 'Enter') document.getElementById('btnAdd').click(); };
-  document.getElementById('btnBulk').onclick = () => {
+  on('btnBulk', () => {
     const txt = prompt('Écris plusieurs noms séparés par des virgules ou des retours à la ligne :');
     if (!txt) return;
-    txt.split(/[,\n;]/).map(s => s.trim()).filter(Boolean).forEach(n => add(n.slice(0, 20)));
+    txt.split(/[,\n;]/).forEach(n => add(n));
     saveRoster(); showEditor();
-  };
-  document.getElementById('btnShuffle').onclick = () => {
-    roster = roster.map(c => ({ ...makeCard(c.name), id: c.id })); saveRoster(); showEditor();
-  };
-  document.getElementById('btnReset').onclick = () => {
-    if (confirm('Remplacer toutes tes cartes par les cartes par défaut ?')) { roster = defaultRoster(); saveRoster(); showEditor(); }
-  };
-  document.getElementById('btnBack').onclick = showMenu;
-  document.getElementById('btnArt').onclick = () => { artMode = artMode === 'photo' ? 'dessin' : 'photo'; store.set('art', artMode); showEditor(); };
+  });
+  on('btnShuffle', () => { roster = roster.map(c => ({ ...makeCard(c.name), id: c.id })); saveRoster(); showEditor(); });
+  on('btnArt', () => { artMode = artMode === 'photo' ? 'dessin' : 'photo'; store.set('art', artMode); showEditor(); });
+  on('btnReset', () => { if (confirm('Remplacer toutes tes cartes par les cartes par défaut ?')) { roster = defaultRoster(); saveRoster(); showEditor(); } });
+  on('btnBack', showMenu);
 
   $app.querySelectorAll('.edit-item').forEach(el => {
     const c = roster.find(x => x.id === el.dataset.id);
     const refresh = () => { saveRoster(); el.querySelector('.card').outerHTML = cardHTML(c); };
     el.querySelectorAll('[data-f]').forEach(inp => inp.onchange = () => {
       const f = inp.dataset.f;
-      if (f === 'name') c.name = inp.value.trim().slice(0, 20) || c.name;
+      if (f === 'name') c.name = cleanName(inp.value) || c.name;
       if (f === 'power') c.power = Math.max(0, Math.min(20, parseInt(inp.value) || 0));
       if (f === 'effect') { c.effect = inp.value; c.power = randomPowerFor(c.effect); el.querySelector('[data-f=power]').value = c.power; }
       refresh();
@@ -151,158 +155,330 @@ function showEditor() {
   });
 }
 
+// ---------- Messages reçus (hôte local ou réseau) ----------
+function onMessage(m) {
+  if (m.t === 'lobby') renderLobby(m.v);
+  else if (m.t === 'game') renderGame(m.v);
+  else if (m.t === 'error') { toast(m.msg); showMenu(); }
+}
+const send = m => session && session.send(m);
+
+// ---------- Salon ----------
+function renderLobby(v) {
+  // garder ce qui est en train d'être tapé
+  const prev = document.getElementById('nameInput');
+  const typed = prev ? prev.value : '', hadFocus = prev && document.activeElement === prev;
+  const link = v.code ? `${location.origin}${location.pathname}?join=${v.code}` : '';
+  setStatus(v.online ? (v.code ? `Salon ${v.code}` : 'Connexion…') : 'Mode solo');
+
+  $app.innerHTML = `
+    <section class="panel lobby">
+      ${v.online ? `
+        <h2>Salon ${v.code ? `<span class="code">${v.code}</span>` : '<span class="spinner"></span>'}</h2>
+        ${v.code ? `<div class="row"><input id="link" readonly value="${esc(link)}"><button id="btnCopy" class="primary">Copier le lien</button></div>
+        <p class="hint">Envoie ce lien à tes amis (ou donne-leur le code).</p>` : ''}
+      ` : `<h2>Partie solo</h2><p class="hint">Ajoute des robots pour tester à plusieurs.</p>`}
+      <div class="cols">
+        <div>
+          <h3>Joueurs (${v.players.length}/${MAX_PLAYERS})</h3>
+          <ul class="plist">${v.players.map((p, i) => `
+            <li>${i === 0 ? '👑' : p.bot ? '🤖' : '🙂'} <b>${esc(p.name)}</b>${p.id === v.you ? ' <small>(toi)</small>' : ''}
+              ${v.host && i > 0 ? `<button class="mini danger" data-kick="${p.id}" title="Retirer">✕</button>` : ''}</li>`).join('')}
+          </ul>
+          ${v.host && v.players.length < MAX_PLAYERS ? `<button id="btnBot">➕ Ajouter un robot</button>` : ''}
+        </div>
+        <div>
+          <h3>Personnages proposés (${v.names.length})</h3>
+          <div class="row"><input id="nameInput" maxlength="20" placeholder="Propose un nom (ex : Bob)"><button id="btnPropose" class="primary">Proposer</button></div>
+          <div class="row wrap"><button id="btnMine">📥 Proposer mes cartes (${roster.length})</button></div>
+          <div class="chips">${v.names.map(n => `
+            <span class="chip">${esc(n.name)} <small>· ${esc(n.by)}</small>
+              ${v.host || n.byId === v.you ? `<button class="x" data-del="${n.id}" title="Retirer">✕</button>` : ''}</span>`).join('') || '<span class="hint">Aucun nom pour l\'instant…</span>'}
+          </div>
+          <p class="hint">Les noms tapés ici reçoivent un effet, une force et un animal au hasard au lancement. S'il y a moins de 6 noms, des personnages par défaut complètent le paquet.</p>
+        </div>
+      </div>
+      ${v.host ? `
+        <div class="row center wrap start">
+          <label>Points pour gagner
+            <select id="target">${[3, 5, 7, 10].map(n => `<option ${n === v.target ? 'selected' : ''}>${n}</option>`).join('')}</select>
+          </label>
+          <button class="big primary" id="btnStart" ${v.players.length < 2 ? 'disabled' : ''}>▶️ Lancer la partie</button>
+        </div>
+        ${v.players.length < 2 ? '<p class="hint center">Il faut au moins 2 joueurs (ajoute un robot pour tester).</p>' : ''}
+      ` : `<p class="wait center"><span class="spinner"></span> En attente que l'hôte lance la partie… (${v.target} points pour gagner)</p>`}
+      <div class="center"><button class="link" id="btnLeave">Quitter le salon</button></div>
+    </section>`;
+
+  const inp = document.getElementById('nameInput');
+  inp.value = typed; if (hadFocus) inp.focus();
+  const propose = () => {
+    const names = inp.value.split(/[,;]/).map(s => cleanName(s)).filter(Boolean);
+    names.forEach(name => send({ t: 'addName', name }));
+    inp.value = ''; inp.focus();
+  };
+  on('btnPropose', propose);
+  inp.onkeydown = e => { if (e.key === 'Enter') propose(); };
+  on('btnMine', () => roster.forEach(c => send({ t: 'addName', name: c.name, card: c })));
+  on('btnBot', () => send({ t: 'addBot' }));
+  on('btnStart', () => send({ t: 'start' }));
+  on('btnCopy', () => navigator.clipboard?.writeText(link).then(() => toast('Lien copié !'), () => toast('Sélectionne le lien pour le copier')));
+  on('btnLeave', () => { if (confirm('Quitter le salon ?')) showMenu(); });
+  const t = document.getElementById('target'); if (t) t.onchange = () => send({ t: 'target', v: +t.value });
+  $app.querySelectorAll('[data-kick]').forEach(b => b.onclick = () => send({ t: 'kick', id: b.dataset.kick }));
+  $app.querySelectorAll('[data-del]').forEach(b => b.onclick = () => send({ t: 'delName', id: b.dataset.del }));
+}
+
 // ---------- Plateau ----------
 function renderGame(v) {
-  const L = v.last;
-  const center = v.phase === 'choose'
-    ? `<div class="arena">
-         <div class="slot">${v.opp.hasPlayed ? backHTML('pop') : '<div class="empty">…</div>'}<span>${v.opp.hasPlayed ? 'Carte posée ✔' : 'Réfléchit…'}</span></div>
-         <div class="vs">VS</div>
-         <div class="slot">${v.me.played ? cardHTML(v.me.played, { cls: 'pop' }) : '<div class="empty">?</div>'}<span>${v.me.played ? 'En attente de l\'adversaire' : 'Choisis une carte'}</span></div>
-       </div>`
-    : `<div class="arena">
-         <div class="slot ${L.winner === 'opp' ? 'win' : L.winner === 'me' ? 'lose' : ''}">${cardHTML(L.theirs, { power: L.theirPow, cls: 'flip' })}</div>
-         <div class="vs">VS</div>
-         <div class="slot ${L.winner === 'me' ? 'win' : L.winner === 'opp' ? 'lose' : ''}">${cardHTML(L.mine, { power: L.myPow, cls: 'flip' })}</div>
-       </div>
-       <div class="result ${L.winner}">${L.winner === 'me' ? `🎉 Tu gagnes la manche (+${L.points})` : L.winner === 'opp' ? `😬 ${esc(v.opp.name)} gagne la manche (+${L.points})` : '🤝 Égalité'}</div>
-       <ul class="log">${L.log.map(l => `<li>${l}</li>`).join('')}</ul>
-       ${v.phase === 'over' ? `
-         <div class="over">${v.over.winner === 'me' ? '🏆 VICTOIRE !' : v.over.winner === 'opp' ? '💥 Défaite…' : '🤝 Match nul'}</div>
-         <div class="row center"><button class="big primary" id="btnAgain">🔁 Rejouer</button><button class="big ghost" id="btnQuit">Menu</button></div>`
-       : `<div class="row center"><button class="big primary" id="btnNext" ${v.me.ready ? 'disabled' : ''}>${v.me.ready ? 'En attente de l\'adversaire…' : 'Manche suivante →'}</button></div>`}`;
+  const P = v.players, L = v.last, many = P.length > 3 ? 'many' : '';
+  const max = Math.max(...P.map(p => p.score));
+
+  const scoreboard = `<div class="scores">${P.map((p, i) => {
+    let st = '';
+    if (v.phase === 'choose') st = p.hasPlayed ? '✔' : '⏳';
+    else if (v.phase === 'reveal') st = p.ready ? '✔' : '…';
+    const gain = v.phase !== 'choose' && L ? L.gains[i] : 0;
+    return `<div class="srow ${i === v.me ? 'me' : ''} ${p.score === max && max > 0 ? 'lead' : ''}">
+      <span class="sname">${p.score === max && max > 0 ? '👑 ' : ''}${esc(p.name)}${i === v.me ? ' (toi)' : ''}</span>
+      <span class="bar"><i style="width:${Math.min(100, p.score / v.target * 100)}%"></i></span>
+      <span class="spts">${p.score}${gain ? `<em class="${gain > 0 ? 'up' : 'down'}">${gain > 0 ? '+' : ''}${gain}</em>` : ''}</span>
+      <span class="sst" title="${p.handCount} carte(s) en main">${st} 🂠${p.handCount}</span>
+    </div>`;
+  }).join('')}</div>`;
+
+  let center;
+  if (v.phase === 'choose') {
+    center = `<div class="arena ${many}">${P.map((p, i) => `
+      <div class="slot">
+        ${i === v.me ? (v.played ? cardHTML(v.played, { cls: 'pop' }) : '<div class="empty">?</div>') : (p.hasPlayed ? backHTML('pop') : '<div class="empty">…</div>')}
+        <span class="who">${esc(p.name)}</span>
+      </div>`).join('')}</div>
+      <p class="hint center">${v.played ? 'En attente des autres joueurs…' : 'Choisis une carte dans ta main 👇'}</p>`;
+  } else {
+    const winTxt = L.winner < 0 ? '🤝 Personne ne gagne la manche'
+      : L.winner === v.me ? `🎉 Tu gagnes la manche !` : `${esc(P[L.winner].name)} gagne la manche`;
+    center = `<div class="arena ${many}">${L.plays.map(x => `
+      <div class="slot ${x.i === L.winner ? 'win' : L.winner >= 0 ? 'lose' : ''}">
+        ${cardHTML(x.card, { power: x.pow, cls: 'flip' })}
+        <span class="who">${esc(P[x.i].name)}${x.i === v.me ? ' (toi)' : ''}</span>
+      </div>`).join('')}</div>
+      <div class="result ${L.winner === v.me ? 'me' : L.winner >= 0 ? 'opp' : ''}">${winTxt}</div>
+      <ul class="log">${L.log.map(l => `<li>${l}</li>`).join('')}</ul>
+      ${v.phase === 'over' ? (() => {
+        const rank = P.map((p, i) => ({ ...p, i })).sort((a, b) => b.score - a.score);
+        const W = v.over.winners, title = W.length > 1
+          ? `🤝 Égalité : ${W.map(i => esc(P[i].name)).join(', ')} !`
+          : W[0] === v.me ? '🏆 TU AS GAGNÉ !' : `🏆 ${esc(P[W[0]].name)} gagne la partie !`;
+        return `<div class="over">${title}</div>
+          <ol class="ranking">${rank.map(p => `<li><b>${esc(p.name)}</b> — ${p.score} pt${p.score > 1 ? 's' : ''}</li>`).join('')}</ol>
+          <div class="row center wrap">${v.me === 0 ? `<button class="big primary" id="btnLobby">🔁 Retour au salon</button>` : `<span class="hint">L'hôte peut relancer une partie.</span>`}
+          <button class="big ghost" id="btnQuit">Quitter</button></div>`;
+      })() : `<div class="row center"><button class="big primary" id="btnNext" ${v.ready ? 'disabled' : ''}>${v.ready ? 'En attente des autres…' : 'Manche suivante →'}</button></div>`}`;
+  }
+
+  const handInfo = v.phase === 'choose' && v.hand.length === 5 && v.round > 1 && !v.played ? '🆕 Nouvelle main de 5 cartes !'
+    : `${v.hand.length} carte${v.hand.length > 1 ? 's' : ''} en main — on reprend 5 cartes quand tout le monde a tout joué`;
 
   $app.innerHTML = `
     <section class="board">
-      <div class="player opp">
-        <div class="pinfo"><b>${esc(v.opp.name)}</b> <span class="score">${v.opp.score} / ${v.target}</span></div>
-        <div class="minihand">${Array.from({ length: v.opp.handCount }, () => backHTML('mini')).join('')}</div>
+      <div class="top">
+        <div class="roundinfo">Manche ${v.round} · Main n°${v.handNo} · Premier à ${v.target} points</div>
+        ${scoreboard}
       </div>
-      <div class="middle">
-        <div class="roundinfo">Manche ${v.round} · Pioche : ${v.deckCount} cartes</div>
-        ${center}
-      </div>
+      <div class="middle">${center}</div>
       <div class="player me">
-        <div class="pinfo"><b>${esc(v.me.name)} (toi)</b> <span class="score">${v.me.score} / ${v.target}</span></div>
-        <div class="hand ${v.phase === 'choose' && !v.me.played ? 'playable' : ''}">${v.me.hand.map(c => cardHTML(c)).join('')}</div>
+        <div class="pinfo"><b>Ta main</b> <span class="hint">${handInfo}</span></div>
+        ${v.bonus ? `<div class="bonus">🦥 Ta prochaine carte aura +${v.bonus} !</div>` : ''}
+        <div class="hand ${v.phase === 'choose' && !v.played ? 'playable' : ''}">${v.hand.map(c => cardHTML(c)).join('') || '<span class="hint">Main vide — attends les autres.</span>'}</div>
       </div>
       <button class="link quit" id="btnLeave">Quitter la partie</button>
     </section>`;
 
-  if (v.phase === 'choose' && !v.me.played)
-    $app.querySelectorAll('.hand .card').forEach(el => el.onclick = () => ctrl.play(el.dataset.uid));
-  const on = (id, f) => { const el = document.getElementById(id); if (el) el.onclick = f; };
-  on('btnNext', () => ctrl.next());
-  on('btnAgain', () => ctrl.again());
+  if (v.phase === 'choose' && !v.played)
+    $app.querySelectorAll('.hand .card').forEach(el => el.onclick = () => send({ t: 'play', uid: el.dataset.uid }));
+  on('btnNext', () => send({ t: 'next' }));
+  on('btnLobby', () => send({ t: 'lobby' }));
   on('btnQuit', showMenu);
   on('btnLeave', () => { if (confirm('Quitter la partie ?')) showMenu(); });
 }
 
-// ---------- Mode solo ----------
-function startSolo() {
-  setStatus('Mode solo');
-  let eng, aiTimer = null;
-  const update = () => {
-    const ai = eng.s.players[1];
-    if (eng.s.phase === 'choose' && !ai.played && !aiTimer) {
-      const e = eng;
-      aiTimer = setTimeout(() => { aiTimer = null; if (ctrl && e === eng) { eng.play(1, aiPick(ai.hand).uid); update(); } }, rand(500, 1300));
-    }
-    if (eng.s.phase === 'reveal' && !ai.ready) eng.next(1);
-    renderGame(eng.view(0));
-  };
-  const start = () => { clearTimeout(aiTimer); aiTimer = null; eng = new Engine(roster, [myName, 'Robot 🤖']); update(); };
-  ctrl = { play: uid => { eng.play(0, uid); update(); }, next: () => { eng.next(0); update(); }, again: start, close() { clearTimeout(aiTimer); } };
-  start();
-}
-
-// ---------- Mode en ligne (PeerJS, pair-à-pair) ----------
+// ---------- Hôte : gère le salon, la partie, les robots et les connexions ----------
 function newCode() { const A = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'; return Array.from({ length: 5 }, () => A[rand(0, A.length - 1)]).join(''); }
 
-function needPeer() {
-  if (typeof Peer === 'undefined') { toast('Impossible de charger le module en ligne (connexion internet ?)'); return false; }
-  return true;
-}
+class Room {
+  constructor(online) {
+    this.online = online; this.code = null; this.peer = null;
+    this.players = [{ id: 'h', name: myName, kind: 'local' }];
+    this.names = []; this.target = 5; this.engine = null; this.timers = {}; this.nid = 1; this.closed = false;
+    if (online) this.openPeer();
+    else {
+      this.handle('h', { t: 'addBot' }); this.handle('h', { t: 'addBot' });
+      roster.forEach(c => this.handle('h', { t: 'addName', name: c.name, card: c }));
+    }
+    this.broadcast();
+  }
 
-function startHost() {
-  if (!needPeer()) return;
-  const code = newCode();
-  const link = `${location.origin}${location.pathname}?join=${code}`;
-  $app.innerHTML = `<section class="panel lobby">
-      <h2>Partie en ligne</h2>
-      <p>Envoie ce lien à ton adversaire :</p>
-      <div class="row"><input id="link" readonly value="${esc(link)}"><button id="btnCopy" class="primary">Copier</button></div>
-      <p>ou donne-lui le code : <span class="code">${code}</span></p>
-      <p class="wait"><span class="spinner"></span> En attente d'un adversaire…</p>
-      <button class="ghost" id="btnBack">Annuler</button>
-    </section>`;
-  document.getElementById('btnCopy').onclick = () => { navigator.clipboard?.writeText(link).then(() => toast('Lien copié !'), () => toast('Copie impossible, sélectionne le lien')); };
-  document.getElementById('btnBack').onclick = showMenu;
-  setStatus('Connexion au serveur…');
-
-  peer = new Peer(PEER_PREFIX + code);
-  let eng = null, conn = null;
-  const push = () => { renderGame(eng.view(0)); conn?.open && conn.send({ t: 'state', v: eng.view(1) }); };
-  const start = guestName => { eng = new Engine(roster, [myName, guestName]); push(); };
-
-  peer.on('open', () => setStatus(`Partie ${code} · en attente`));
-  peer.on('error', e => {
-    if (e.type === 'unavailable-id') { peer.destroy(); return startHost(); }
-    toast('Erreur réseau : ' + e.type); setStatus('Erreur réseau');
-  });
-  peer.on('connection', c => {
-    if (conn && conn.open) { c.on('open', () => { c.send({ t: 'full' }); setTimeout(() => c.close(), 500); }); return; }
-    conn = c;
-    c.on('data', m => {
-      if (m.t === 'hello') { setStatus(`En ligne · ${code}`); toast(`${m.name} a rejoint la partie !`); start(String(m.name || 'Invité').slice(0, 16)); }
-      if (!eng) return;
-      if (m.t === 'play') eng.play(1, m.uid);
-      if (m.t === 'next') eng.next(1);
-      if (m.t === 'again') return start(eng.s.players[1].name);
-      push();
+  openPeer() {
+    const code = newCode();
+    this.peer = new Peer(PEER_PREFIX + code);
+    this.peer.on('open', () => { this.code = code; this.broadcast(); });
+    this.peer.on('error', e => {
+      if (e.type === 'unavailable-id') { this.peer.destroy(); return this.openPeer(); }
+      if (e.type === 'peer-unavailable') return;
+      toast('Erreur réseau : ' + e.type);
     });
-    c.on('close', () => { if (ctrl) { toast('Ton adversaire est parti.'); setStatus('Adversaire déconnecté'); } });
-  });
-  ctrl = {
-    play: uid => { if (eng) { eng.play(0, uid); push(); } },
-    next: () => { if (eng) { eng.next(0); push(); } },
-    again: () => start(eng.s.players[1].name),
-    close() { peer?.destroy(); },
-  };
-}
-
-function startGuest(code) {
-  if (!needPeer()) return;
-  $app.innerHTML = `<section class="panel lobby"><p class="wait"><span class="spinner"></span> Connexion à la partie <b>${esc(code)}</b>…</p>
-    <button class="ghost" id="btnBack">Annuler</button></section>`;
-  document.getElementById('btnBack').onclick = () => { history.replaceState(null, '', location.pathname); showMenu(); };
-  setStatus('Connexion…');
-  peer = new Peer();
-  let conn = null;
-  const fail = msg => { toast(msg); setStatus(''); };
-  peer.on('open', () => {
-    conn = peer.connect(PEER_PREFIX + code, { reliable: true });
-    conn.on('open', () => { conn.send({ t: 'hello', name: myName }); setStatus(`En ligne · ${code}`); });
-    conn.on('data', m => {
-      if (m.t === 'state') renderGame(m.v);
-      if (m.t === 'full') fail('Cette partie est déjà complète.');
+    this.peer.on('connection', c => {
+      c.on('data', m => {
+        if (!m || typeof m !== 'object') return;
+        if (m.t === 'hello' && !c.pid) {
+          if (this.engine) return c.send({ t: 'error', msg: 'La partie a déjà commencé, attends la prochaine.' });
+          if (this.players.length >= MAX_PLAYERS) return c.send({ t: 'error', msg: 'Le salon est complet.' });
+          c.pid = 'p' + this.nid++;
+          const name = cleanName(m.name, 16) || 'Invité';
+          this.players.push({ id: c.pid, name, kind: 'remote', conn: c });
+          toast(`${name} a rejoint le salon !`);
+          return this.broadcast();
+        }
+        if (c.pid) this.handle(c.pid, m);
+      });
+      c.on('close', () => this.onLeave(c.pid));
     });
-    conn.on('close', () => { if (ctrl) { toast("L'hôte a quitté la partie."); setStatus('Hôte déconnecté'); } });
-  });
-  peer.on('error', e => fail(e.type === 'peer-unavailable' ? 'Partie introuvable. Vérifie le code.' : 'Erreur réseau : ' + e.type));
-  const send = m => conn?.open && conn.send(m);
-  ctrl = {
-    play: uid => send({ t: 'play', uid }),
-    next: () => send({ t: 'next' }),
-    again: () => send({ t: 'again' }),
-    close() { peer?.destroy(); },
-  };
+  }
+
+  onLeave(pid) {
+    const p = this.players.find(x => x.id === pid);
+    if (!p || this.closed) return;
+    toast(`${p.name} est parti.`);
+    if (this.engine) {
+      // un robot prend sa place
+      p.kind = 'bot'; p.conn = null;
+      const q = this.engine.s.players[this.engine.indexOf(pid)];
+      if (q) { q.bot = true; q.name += ' 🤖'; }
+    } else this.players = this.players.filter(x => x !== p);
+    this.broadcast();
+  }
+
+  lobbyView(pid) {
+    return {
+      online: this.online, code: this.code, target: this.target, you: pid, host: pid === 'h',
+      players: this.players.map(p => ({ id: p.id, name: p.name, bot: p.kind === 'bot' })),
+      names: this.names.map(({ id, name, by, byId }) => ({ id, name, by, byId })),
+    };
+  }
+
+  handle(pid, m) {
+    const p = this.players.find(x => x.id === pid);
+    if (!p) return;
+    const host = pid === 'h', E = this.engine;
+    switch (m.t) {
+      case 'addName': {
+        if (E || this.names.length >= 200) break;
+        const name = cleanName(m.name);
+        if (!name || this.names.some(n => n.byId === pid && n.name === name)) break;
+        this.names.push({ id: 'n' + this.nid++, name, by: p.name, byId: pid, card: m.card ? sanitizeCard({ ...m.card, name }) : null });
+        break;
+      }
+      case 'delName': this.names = this.names.filter(n => !(n.id === m.id && (host || n.byId === pid))); break;
+      case 'addBot':
+        if (host && !E && this.players.length < MAX_PLAYERS) {
+          const used = this.players.map(x => x.name);
+          const name = BOT_NAMES.find(n => !used.includes(n)) || 'Robot ' + this.nid;
+          this.players.push({ id: 'b' + this.nid++, name, kind: 'bot' });
+        }
+        break;
+      case 'kick': {
+        const k = this.players.find(x => x.id === m.id && x.id !== 'h');
+        if (host && !E && k) {
+          this.players = this.players.filter(x => x !== k);
+          if (k.conn) { k.conn.send({ t: 'error', msg: "L'hôte t'a retiré du salon." }); setTimeout(() => k.conn.close(), 400); }
+        }
+        break;
+      }
+      case 'target': if (host && [3, 5, 7, 10].includes(+m.v)) this.target = +m.v; break;
+      case 'start': if (host && !E && this.players.length >= 2) this.start(); break;
+      case 'play': if (E) E.play(E.indexOf(pid), m.uid); break;
+      case 'next': if (E) E.next(E.indexOf(pid)); break;
+      case 'lobby': if (host && E) this.engine = null; break;
+      default: return;
+    }
+    this.broadcast();
+  }
+
+  start() {
+    const cards = this.names.map(n => n.card ? { ...n.card } : makeCard(n.name));
+    const extra = shuffle(defaultRoster()).filter(d => !cards.some(c => c.name === d.name));
+    while (cards.length < 6 && extra.length) cards.push(extra.pop());
+    this.engine = new Engine(cards, this.players.map(p => ({ id: p.id, name: p.name, bot: p.kind === 'bot' })), this.target);
+    this.timers = {};
+  }
+
+  tickBots() {
+    const E = this.engine;
+    if (!E) return;
+    const s = E.s;
+    // en fin de manche, les robots sont prêts tout de suite
+    if (s.phase === 'reveal') s.players.forEach((q, i) => { if (q.bot && !q.ready && s.phase === 'reveal') E.next(i); });
+    if (s.phase === 'choose') s.players.forEach((q, i) => {
+      const key = s.round + ':' + i;
+      if (!q.bot || q.played || this.timers[key]) return;
+      this.timers[key] = setTimeout(() => {
+        if (this.closed || this.engine !== E || s.phase !== 'choose' || q.played || !q.hand.length) return;
+        E.play(i, aiPick(q.hand).uid);
+        this.broadcast();
+      }, rand(500, 1600));
+    });
+  }
+
+  broadcast() {
+    if (this.closed) return;
+    this.tickBots();
+    const E = this.engine;
+    for (const p of this.players) {
+      const msg = E ? { t: 'game', v: E.view(E.indexOf(p.id)) } : { t: 'lobby', v: this.lobbyView(p.id) };
+      if (p.kind === 'local') onMessage(msg);
+      else if (p.kind === 'remote' && p.conn && p.conn.open) p.conn.send(msg);
+    }
+  }
+
+  send(m) { this.handle('h', m); }
+  close() {
+    this.closed = true;
+    Object.values(this.timers).forEach(clearTimeout);
+    if (this.peer) this.peer.destroy();
+  }
 }
 
-function leaveGame() {
-  const c = ctrl; ctrl = null;
-  c?.close(); peer = null; setStatus('');
+// ---------- Invité ----------
+class Guest {
+  constructor(code) {
+    this.closed = false;
+    $app.innerHTML = `<section class="panel lobby center"><p class="wait"><span class="spinner"></span> Connexion au salon <b>${esc(code)}</b>…</p>
+      <button class="ghost" id="btnBack">Annuler</button></section>`;
+    on('btnBack', () => { history.replaceState(null, '', location.pathname); showMenu(); });
+    setStatus('Connexion…');
+    this.peer = new Peer();
+    this.peer.on('open', () => {
+      this.conn = this.peer.connect(PEER_PREFIX + code, { reliable: true });
+      this.conn.on('open', () => { this.conn.send({ t: 'hello', name: myName }); setStatus(`Salon ${code}`); });
+      this.conn.on('data', m => { if (!this.closed) onMessage(m); });
+      this.conn.on('close', () => { if (!this.closed) { toast("L'hôte a fermé le salon."); setStatus('Déconnecté'); } });
+    });
+    this.peer.on('error', e => {
+      if (this.closed) return;
+      toast(e.type === 'peer-unavailable' ? 'Salon introuvable. Vérifie le code ou le lien.' : 'Erreur réseau : ' + e.type);
+      if (e.type === 'peer-unavailable') showMenu();
+    });
+  }
+  send(m) { if (this.conn && this.conn.open) this.conn.send(m); }
+  close() { this.closed = true; this.peer.destroy(); }
 }
 
-document.getElementById('homeLink').onclick = () => { if (!ctrl || confirm('Quitter la partie ?')) showMenu(); };
+function leave() {
+  const s = session; session = null;
+  if (s) s.close();
+  setStatus('');
+}
+
+document.getElementById('homeLink').onclick = () => { if (!session || confirm('Quitter la partie ?')) showMenu(); };
 showMenu();
