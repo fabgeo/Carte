@@ -1,160 +1,201 @@
 // ===== Moteur de jeu (tourne chez l'hôte) — de 2 à 8 joueurs =====
-const HAND_SIZE = 5;
-const MAX_HANDS = 10;
-
-function shuffle(a) { for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; }
+// Grille de 12 cartes (3 lignes × 4 colonnes), case i : colonne i % 4, ligne floor(i / 4).
 
 class Engine {
-  // cards : modèles de cartes ; players : [{id, name, bot}]
-  constructor(cards, players, target = 5) {
-    let uid = 0;
-    const need = Math.max(30, players.length * HAND_SIZE * 2);
-    let pool = cards.slice();
-    while (pool.length < need) pool = pool.concat(cards);
+  constructor(players, target = 100) {
     this.s = {
-      target, round: 1, hand: 1, phase: 'choose', last: null, over: null,
-      deck: shuffle(pool.map(c => ({ ...c, uid: 'c' + (uid++) }))),
-      discard: [],
-      players: players.map(p => ({ pid: p.id, name: p.name, bot: !!p.bot, hand: [], score: 0, played: null, ready: false, bonus: 0 })),
+      target, roundNo: 0, phase: 'reveal', deck: [], discard: [],
+      players: players.map(p => ({ pid: p.id, name: p.name, bot: !!p.bot, grid: [], total: 0, history: [], ready: false })),
+      turn: 0, drawn: null, drawnFrom: null, mustFlip: false, closer: -1,
+      log: [], result: null, over: null,
     };
-    this.dealAll();
+    this.newRound();
   }
 
-  drawOne() {
+  newRound() {
     const s = this.s;
-    if (!s.deck.length) { s.deck = shuffle(s.discard); s.discard = []; }
-    return s.deck.pop();
-  }
-
-  // Tout le monde reçoit une nouvelle main de 5 cartes
-  dealAll() {
-    for (const p of this.s.players) {
-      p.hand = [];
-      for (let k = 0; k < HAND_SIZE; k++) { const c = this.drawOne(); if (c) p.hand.push(c); }
+    s.roundNo++;
+    s.deck = newDeck();
+    for (const p of s.players) {
+      p.grid = Array.from({ length: GRID }, () => ({ v: s.deck.pop(), up: false, gone: false }));
+      p.ready = false;
     }
+    s.discard = [s.deck.pop()];
+    s.phase = 'reveal'; s.drawn = null; s.drawnFrom = null; s.mustFlip = false; s.closer = -1; s.result = null;
+    s.log = [`Manche ${s.roundNo} : chacun retourne 2 cartes. La plus petite somme commence !`];
   }
 
   indexOf(pid) { return this.s.players.findIndex(p => p.pid === pid); }
+  say(msg) { this.s.log.unshift(msg); this.s.log.length = Math.min(this.s.log.length, 6); }
+  upCount(p) { return p.grid.filter(c => c.up && !c.gone).length; }
+  visibleSum(p) { return p.grid.reduce((a, c) => a + (c.up && !c.gone ? c.v : 0), 0); }
+  hasHidden(p) { return p.grid.some(c => !c.up && !c.gone); }
 
-  play(i, uid) {
-    const s = this.s, p = s.players[i];
-    if (!p || s.phase !== 'choose' || p.played) return false;
-    const idx = p.hand.findIndex(c => c.uid === uid);
-    if (idx < 0) return false;
-    p.played = p.hand.splice(idx, 1)[0];
-    if (s.players.every(q => q.played)) this.resolve();
-    return true;
-  }
-
-  resolve() {
-    const s = this.s, P = s.players;
-    const plays = P.map((p, i) => ({ i, card: p.played, pow: p.played.power }));
-    const L = [];
-    const who = x => `<b>${esc(x.card.name)}</b> <small>(${esc(P[x.i].name)})</small>`;
-    const sh = x => x.card.effect === 'bouclier';
-    const eff = k => plays.filter(x => x.card.effect === k);
-    const others = x => plays.filter(y => y !== x);
-    const strongestOther = x => others(x).filter(y => !sh(y)).sort((a, b) => b.pow - a.pow)[0];
-    const leaderScore = Math.max(...P.map(p => p.score));
-
-    eff('chance').forEach(x => { x.pow = rand(0, 12); L.push(`🎲 ${who(x)} tente sa chance : ${x.pow} !`); });
-    plays.forEach(x => {
-      const p = P[x.i];
-      if (p.bonus) { x.pow += p.bonus; L.push(`🦥 ${who(x)} profite de la patience : +${p.bonus}.`); p.bonus = 0; }
-    });
-    eff('copie').forEach(x => {
-      const t = others(x).sort((a, b) => b.pow - a.pow)[0];
-      if (t) { x.pow = t.pow; L.push(`🪞 ${who(x)} copie la force de ${who(t)} (${x.pow}).`); }
-    });
-    eff('revanche').forEach(x => {
-      const gap = leaderScore - P[x.i].score;
-      if (gap > 0) { x.pow += gap; L.push(`😤 ${who(x)} prend sa revanche : +${gap}.`); }
-    });
-    eff('boost').forEach(x => { x.pow += 3; L.push(`⚡ ${who(x)} se booste : +3.`); });
-    eff('dernier').forEach(x => { if (P[x.i].hand.length === 0) { x.pow += 4; L.push(`🏁 ${who(x)} a le dernier mot : +4.`); } });
-    eff('echange').forEach(x => {
-      const t = strongestOther(x);
-      if (t && t.pow > x.pow) { [x.pow, t.pow] = [t.pow, x.pow]; L.push(`🔁 ${who(x)} échange sa force avec ${who(t)} !`); }
-    });
-    eff('affaiblir').forEach(x => {
-      const ts = others(x).filter(y => !sh(y));
-      ts.forEach(y => { y.pow = Math.max(0, y.pow - 2); });
-      L.push(`💀 ${who(x)} maudit tout le monde : -2${ts.length < others(x).length ? ' (sauf les boucliers 🛡️)' : ''}.`);
-    });
-    // Les renvois visent tous en même temps
-    eff('renvoi').map(x => [x, strongestOther(x)]).forEach(([x, t]) => {
-      if (t) { t.returned = true; L.push(`↩️ ${who(x)} renvoie ${who(t)} : elle compte 0 !`); }
-    });
-    plays.forEach(x => { if (x.returned) x.pow = 0; });
-    eff('patience').forEach(x => { x.pow = 0; P[x.i].bonus = 5; L.push(`🦥 ${who(x)} patiente : sa prochaine carte aura +5.`); });
-
-    const inv = eff('inversion').length % 2 === 1;
-    if (inv) L.push(`🔄 Inversion ! La carte la plus faible gagne.`);
-    const sorted = plays.slice().sort((a, b) => inv ? a.pow - b.pow : b.pow - a.pow);
-    const w = (sorted.length === 1 || sorted[0].pow !== sorted[1].pow) ? sorted[0] : null;
-    const gains = P.map(() => 0);
-
-    if (w) {
-      const bomb = others(w).find(x => x.card.effect === 'bombe');
-      if (bomb && !sh(w)) L.push(`💣 ${who(bomb)} explose : ${who(w)} ne marque rien !`);
-      else {
-        const pts = w.card.effect === 'double' ? 2 : 1;
-        gains[w.i] += pts;
-        if (pts === 2) L.push(`✨ ${who(w)} double la mise !`);
-        if (w.card.effect === 'vol') {
-          const victims = P.map((p, i) => i).filter(i => i !== w.i && P[i].score > 0).sort((a, b) => P[b].score - P[a].score);
-          if (victims.length) { gains[victims[0]] -= 1; gains[w.i] += 1; L.push(`🦝 ${who(w)} vole 1 point à ${esc(P[victims[0]].name)} !`); }
-        }
-      }
-    } else L.push('🤝 Égalité en tête : personne ne gagne la manche.');
-
-    const weak = plays.slice().sort((a, b) => a.pow - b.pow);
-    if (weak.length > 1 && weak[0].pow !== weak[1].pow && weak[0] !== w && weak[0].card.effect === 'outsider') {
-      gains[weak[0].i] += 1; L.push(`🐢 ${who(weak[0])} est le plus faible… et marque quand même 1 point !`);
-    }
-
-    P.forEach((p, i) => { p.score = Math.max(0, p.score + gains[i]); });
-    plays.forEach(x => s.discard.push(x.card));
-    s.last = { plays: plays.map(x => ({ i: x.i, card: x.card, pow: x.pow })), winner: w ? w.i : -1, gains, log: L };
-    s.phase = 'reveal';
-    P.forEach(p => { p.played = null; p.ready = false; });
-  }
-
-  next(i) {
+  drawFromDeck() {
     const s = this.s;
-    if (s.phase !== 'reveal' || !s.players[i]) return false;
-    s.players[i].ready = true;
-    if (!s.players.every(p => p.ready)) return true;
-    const scores = s.players.map(p => p.score), max = Math.max(...scores);
-    const allEmpty = s.players.every(p => p.hand.length === 0);
-    // fin : quelqu'un atteint le score, ou sécurité après MAX_HANDS mains
-    if (max >= s.target || (allEmpty && s.hand >= MAX_HANDS)) {
-      s.phase = 'over';
-      s.over = { winners: scores.map((x, i) => i).filter(i => scores[i] === max) };
+    if (!s.deck.length) { // on remélange la défausse (sauf la carte du dessus)
+      const top = s.discard.pop();
+      s.deck = shuffle(s.discard); s.discard = [top];
+      this.say('🔄 La pioche est vide : on remélange la défausse.');
+    }
+    return s.deck.pop();
+  }
+
+  // --- Actions (i = index du joueur) ---
+  act(i, m) {
+    const s = this.s, p = s.players[i];
+    if (!p) return false;
+    if (s.phase === 'reveal') {
+      if (m.t !== 'cell') return false;
+      const c = p.grid[m.i];
+      if (!c || c.up || this.upCount(p) >= 2) return false;
+      c.up = true;
+      if (s.players.every(q => this.upCount(q) >= 2)) this.startPlay();
       return true;
     }
-    s.phase = 'choose';
-    s.round++;
-    if (allEmpty) { this.dealAll(); s.hand++; }
-    return true;
+    if (s.phase === 'end' || s.phase === 'over') {
+      if (m.t !== 'next') return false;
+      p.ready = true;
+      if (s.phase === 'end' && s.players.every(q => q.ready)) this.newRound();
+      return true;
+    }
+    if (s.phase !== 'play' || s.turn !== i) return false;
+
+    if (m.t === 'drawDeck' && s.drawn === null && !s.mustFlip) {
+      s.drawn = this.drawFromDeck(); s.drawnFrom = 'deck';
+      return true;
+    }
+    if (m.t === 'takeDiscard' && s.drawn === null && !s.mustFlip && s.discard.length) {
+      s.drawn = s.discard.pop(); s.drawnFrom = 'discard';
+      return true;
+    }
+    if (m.t === 'discardDrawn' && s.drawn !== null && s.drawnFrom === 'deck') {
+      s.discard.push(s.drawn);
+      this.say(`${esc(p.name)} défausse un ${s.drawn}.`);
+      s.drawn = null; s.drawnFrom = null;
+      if (this.hasHidden(p)) s.mustFlip = true; else this.endTurn(i);
+      return true;
+    }
+    if (m.t === 'cell') {
+      const c = p.grid[m.i];
+      if (!c || c.gone) return false;
+      if (s.drawn !== null) { // échange avec la carte piochée
+        const old = c.v, wasUp = c.up;
+        c.v = s.drawn; c.up = true;
+        s.discard.push(old);
+        this.say(`${esc(p.name)} pose un ${s.drawn} et défausse ${wasUp ? 'un ' + old : 'une carte cachée (' + old + ')'}.`);
+        s.drawn = null; s.drawnFrom = null;
+        this.endTurn(i);
+        return true;
+      }
+      if (s.mustFlip && !c.up) {
+        c.up = true; s.mustFlip = false;
+        this.say(`${esc(p.name)} retourne un ${c.v}.`);
+        this.endTurn(i);
+        return true;
+      }
+    }
+    return false;
   }
 
-  // Vue d'un joueur : on cache les mains des autres.
+  startPlay() {
+    const s = this.s;
+    const sums = s.players.map(p => this.visibleSum(p));
+    const min = Math.min(...sums);
+    const tied = sums.map((x, i) => i).filter(i => sums[i] === min);
+    s.turn = tied[rand(0, tied.length - 1)];
+    s.phase = 'play';
+    this.say(`🎯 ${esc(s.players[s.turn].name)} a la plus petite somme (${min}) et commence${tied.length > 1 ? ' (tiré au sort parmi les égalités)' : ''} !`);
+  }
+
+  // Une colonne de 3 cartes visibles identiques disparaît
+  clearColumns(p) {
+    for (let col = 0; col < COLS; col++) {
+      const cells = [col, col + COLS, col + 2 * COLS].map(k => p.grid[k]);
+      if (cells.every(c => c.up && !c.gone) && cells.every(c => c.v === cells[0].v)) {
+        cells.forEach(c => { c.gone = true; });
+        this.s.discard.push(cells[0].v);
+        this.say(`✨ ${esc(p.name)} complète une colonne de ${cells[0].v} : elle disparaît !`);
+      }
+    }
+  }
+
+  endTurn(i) {
+    const s = this.s, p = s.players[i];
+    this.clearColumns(p);
+    if (s.closer < 0 && !this.hasHidden(p)) {
+      s.closer = i;
+      this.say(`🏁 ${esc(p.name)} a retourné toutes ses cartes ! Dernier tour pour les autres.`);
+    }
+    s.turn = (i + 1) % s.players.length;
+    if (s.turn === s.closer) this.endRound();
+  }
+
+  endRound() {
+    const s = this.s, P = s.players;
+    P.forEach(p => { p.grid.forEach(c => { c.up = true; }); this.clearColumns(p); });
+    const scores = P.map(p => p.grid.reduce((a, c) => a + (c.gone ? 0 : c.v), 0));
+    const raw = scores.slice();
+    const others = scores.filter((x, i) => i !== s.closer);
+    let doubled = false;
+    if (s.closer >= 0 && scores[s.closer] > 0 && others.some(x => x <= scores[s.closer])) {
+      scores[s.closer] *= 2; doubled = true;
+    }
+    P.forEach((p, i) => { p.total += scores[i]; p.history.push(scores[i]); p.ready = false; });
+    s.result = { raw, scores, closer: s.closer, doubled };
+    s.drawn = null; s.mustFlip = false;
+    const totals = P.map(p => p.total);
+    if (Math.max(...totals) >= s.target) {
+      const min = Math.min(...totals);
+      s.phase = 'over';
+      s.over = { winners: totals.map((x, i) => i).filter(i => totals[i] === min) };
+    } else s.phase = 'end';
+  }
+
+  // Vue d'un joueur : les cartes cachées restent cachées pour tout le monde
   view(i) {
-    const s = this.s, me = s.players[i];
+    const s = this.s, showAll = s.phase === 'end' || s.phase === 'over';
     return {
-      phase: s.phase, round: s.round, handNo: s.hand, target: s.target, me: i,
-      hand: me.hand, played: me.played, ready: me.ready, bonus: me.bonus,
-      players: s.players.map((p, j) => ({ name: p.name, score: p.score, handCount: p.hand.length, hasPlayed: !!p.played, ready: p.ready, bot: p.bot })),
-      last: s.last, over: s.over,
+      me: i, phase: s.phase, roundNo: s.roundNo, target: s.target, turn: s.turn, closer: s.closer,
+      deckCount: s.deck.length, discardTop: s.discard.length ? s.discard[s.discard.length - 1] : null,
+      drawn: s.drawn, drawnFrom: s.drawnFrom, mustFlip: s.mustFlip, log: s.log, result: s.result, over: s.over,
+      players: s.players.map(p => ({
+        name: p.name, bot: p.bot, total: p.total, history: p.history, ready: p.ready,
+        visible: this.visibleSum(p), upCount: this.upCount(p),
+        grid: p.grid.map(c => ({ v: c.up || showAll ? c.v : null, gone: c.gone })),
+      })),
     };
   }
 }
 
-// Petit robot
-function aiPick(hand) {
-  if (hand.length > 1 && Math.random() < 0.3) return hand[rand(0, hand.length - 1)];
-  const bonus = { boost: 3, renvoi: 6, copie: 6, chance: 6, echange: 5, revanche: 2, patience: 3, dernier: hand.length === 1 ? 4 : -6 };
-  const score = c => c.power + (bonus[c.effect] || 0);
-  return hand.slice().sort((a, b) => score(b) - score(a))[0];
+// ===== Robot =====
+// Renvoie la meilleure case où poser la valeur x, et le gain estimé.
+function botTarget(grid, x) {
+  let best = null, gain = -Infinity;
+  for (let k = 0; k < GRID; k++) {
+    const c = grid[k];
+    if (c.gone) continue;
+    const col = k % COLS, mates = [col, col + COLS, col + 2 * COLS].filter(j => j !== k).map(j => grid[j]);
+    let g;
+    if (c.up) g = c.v - x; else g = 4.5 - x; // une carte cachée vaut ~4,5 en moyenne
+    if (mates.every(m => m.up && !m.gone && m.v === x) && !(c.up && c.v === x)) g += 2 * x + 8; // colonne complétée
+    else if (mates.some(m => m.up && !m.gone && m.v === x) && !(c.up && c.v === x)) g += 1.5;
+    if (g > gain) { gain = g; best = k; }
+  }
+  return { best, gain };
+}
+
+function botMove(e, i) {
+  const s = e.s, p = s.players[i];
+  const hidden = () => p.grid.map((c, k) => k).filter(k => !p.grid[k].up && !p.grid[k].gone);
+  if (s.phase === 'reveal') { const h = hidden(); return { t: 'cell', i: h[rand(0, h.length - 1)] }; }
+  if (s.mustFlip) { const h = hidden(); return { t: 'cell', i: h[rand(0, h.length - 1)] }; }
+  if (s.drawn !== null) {
+    const { best, gain } = botTarget(p.grid, s.drawn);
+    if (s.drawnFrom === 'discard' || gain > 1.5) return { t: 'cell', i: best };
+    return { t: 'discardDrawn' };
+  }
+  const top = s.discard[s.discard.length - 1];
+  if (top !== undefined && botTarget(p.grid, top).gain > 2.5) return { t: 'takeDiscard' };
+  return { t: 'drawDeck' };
 }
